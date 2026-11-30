@@ -19,6 +19,8 @@ We use *breaking :warning:* to mark changes that are not backward compatible (re
 - [#298](https://github.com/thanos-io/objstore/pull/298) Azure: Only set a header if the ContentType is set.
 
 ### Fixed
+- S3: Abort an in-progress multipart upload on every upload failure (including context cancellation) using a detached context, and attach any abort failure to the original error instead of discarding or replacing it. This also fixes a data race between the HTTP transport streaming a part and the upload loop reusing its buffer.
+- S3: Make `Iter`/`IterWithAttributes` return a complete listing only when every list-objects page succeeds and the pagination cursor advances continuously; a page error, a truncated response without a continuation marker, or a non-advancing cursor now returns an error instead of silently returning partial results, and objects repeated across pages are deduplicated.
 - [#287](https://github.com/thanos-io/objstore/pull/287) S3: Fix goroutine leak in `Iter` and `IterWithAttributes` when iteration stops early.
 - [#283](https://github.com/thanos-io/objstore/pull/283) Metrics: Fix `objstore_bucket_operation_transferred_bytes` never recorded when the underlying reader is read via `io.ReaderAt` (e.g. concurrent multipart uploads).
 - [#294](https://github.com/thanos-io/objstore/pull/294) S3: *breaking :warning:* Return credential retrieval errors when `aws_sdk_auth` is set instead of silently falling back to anonymous (unsigned) requests.

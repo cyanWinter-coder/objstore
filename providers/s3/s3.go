@@ -410,54 +410,19 @@ func (b *Bucket) IterWithAttributes(ctx context.Context, dir string, f func(attr
 
 	appliedOpts := objstore.ApplyIterOptions(options...)
 
-	opts := minio.ListObjectsOptions{
-		Prefix:    dir,
-		Recursive: appliedOpts.Recursive,
-		UseV1:     b.listObjectsV1,
+	// Default listing is delimited at "/"; a recursive listing has no delimiter.
+	delimiter := DirDelim
+	if appliedOpts.Recursive {
+		delimiter = ""
 	}
 
-	listCtx, cancel := context.WithCancel(ctx)
-	objects := b.client.ListObjects(listCtx, b.name, opts)
-	// minio-go requires the channel to be drained after canceling, otherwise its listing goroutine leaks.
-	defer func() {
-		cancel()
-		for range objects {
+	return b.iteratePages(ctx, dir, delimiter, func(obj listedObject) error {
+		attr, ok := iterObject(obj, dir, appliedOpts)
+		if !ok {
+			return nil
 		}
-	}()
-
-	for object := range objects {
-		// Catch the error when failed to list objects.
-		if object.Err != nil {
-			return object.Err
-		}
-		// This sometimes happens with empty buckets.
-		if object.Key == "" {
-			continue
-		}
-		// The s3 client can also return the directory itself in the ListObjects call above.
-		if object.Key == dir {
-			continue
-		}
-
-		attr := objstore.IterObjectAttributes{
-			Name: object.Key,
-		}
-		if appliedOpts.LastModified {
-			attr.SetLastModified(object.LastModified)
-		}
-		if appliedOpts.Size && !strings.HasSuffix(object.Key, objstore.DirDelim) {
-			attr.SetSize(object.Size)
-		}
-		if appliedOpts.Version && object.ETag != "" && !strings.HasSuffix(object.Key, objstore.DirDelim) {
-			attr.SetVersion(&objstore.ObjectVersion{Type: objstore.ETag, Value: object.ETag})
-		}
-
-		if err := f(attr); err != nil {
-			return err
-		}
-	}
-
-	return ctx.Err()
+		return f(attr)
+	})
 }
 
 func (b *Bucket) Iter(ctx context.Context, dir string, f func(string) error, opts ...objstore.IterOption) error {
@@ -600,9 +565,8 @@ func (b *Bucket) Upload(ctx context.Context, name string, r io.Reader, opts ...o
 		putOpts.SetMatchETag(uploadOpts.Condition.Value)
 	}
 
-	if _, err := b.client.PutObject(
+	if _, err := b.uploadObject(
 		ctx,
-		b.name,
 		name,
 		r,
 		size,
