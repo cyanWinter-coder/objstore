@@ -19,6 +19,9 @@ We use *breaking :warning:* to mark changes that are not backward compatible (re
 - [#298](https://github.com/thanos-io/objstore/pull/298) Azure: Only set a header if the ContentType is set.
 
 ### Fixed
+- Tracing: a single logical operation now produces exactly one lifecycle span no matter how many tracing/prefix wrappers it passes through, and `Get`/`GetRange` spans are ended exactly once (on reader `Close`). Operations that are short-circuited (unsupported/invalid options) or canceled (including a backend error racing cancellation) are classified consistently and no longer reported as backend failures; backend errors are recorded once. Without a configured tracer no span is started and no reader wrapper is allocated.
+- Metrics: stacked metric wrappers count each logical operation once instead of once per wrapper, and cancellation/deadline expiry is recognized consistently so canceled or short-circuited operations no longer increment `objstore_bucket_operation_failures_total`.
+- Errors: cleanup failures in `DownloadFile`/`DownloadDir` are aggregated with the original failure instead of being logged and dropped, keeping the primary root cause first while every cleanup cause stays inspectable with `errors.Is`/`errors.As`. Aggregated errors from `errutil` now unwrap all contained errors.
 - [#287](https://github.com/thanos-io/objstore/pull/287) S3: Fix goroutine leak in `Iter` and `IterWithAttributes` when iteration stops early.
 - [#283](https://github.com/thanos-io/objstore/pull/283) Metrics: Fix `objstore_bucket_operation_transferred_bytes` never recorded when the underlying reader is read via `io.ReaderAt` (e.g. concurrent multipart uploads).
 - [#294](https://github.com/thanos-io/objstore/pull/294) S3: *breaking :warning:* Return credential retrieval errors when `aws_sdk_auth` is set instead of silently falling back to anonymous (unsigned) requests.

@@ -24,6 +24,8 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
 	"golang.org/x/sync/errgroup"
+
+	"github.com/thanos-io/objstore/errutil"
 )
 
 type ObjProvider string
@@ -136,6 +138,15 @@ type InstrumentedBucketReader interface {
 	// ReaderWithExpectedErrs allows to specify a filter that marks certain errors as expected, so it will not increment
 	// objstore_bucket_operation_failures_total metric.
 	ReaderWithExpectedErrs(IsOpFailureExpectedFunc) BucketReader
+}
+
+// BucketUnwrapper is implemented by bucket wrappers that can reveal the bucket
+// they wrap. Instrumentation wrappers use it to detect an already instrumented
+// bucket in the chain, so a single logical operation is instrumented only once
+// (one lifecycle span and one set of metrics) no matter how many wrappers it
+// passes through.
+type BucketUnwrapper interface {
+	UnwrapBucket() Bucket
 }
 
 var ErrOptionNotSupported = errors.New("iter option is not supported")
@@ -567,6 +578,11 @@ func UploadFile(ctx context.Context, logger log.Logger, bkt Bucket, src, dst str
 // DirDelim is the delimiter used to model a directory structure in an object store bucket.
 const DirDelim = "/"
 
+// removePartialPath removes a partially downloaded file or directory. It is a
+// package variable so tests can simulate cleanup failures; production code must
+// not override it.
+var removePartialPath = os.RemoveAll
+
 // DownloadFile downloads the src file from the bucket to dst. If dst is an existing
 // directory, a file with the same name as the source is created in dst.
 // If destination file is already existing, download file will overwrite it.
@@ -591,8 +607,12 @@ func DownloadFile(ctx context.Context, logger log.Logger, bkt BucketReader, src,
 	}
 	defer func() {
 		if err != nil {
-			if rerr := os.Remove(dst); rerr != nil {
-				level.Warn(logger).Log("msg", "failed to remove partially downloaded file", "file", dst, "err", rerr)
+			if rerr := removePartialPath(dst); rerr != nil {
+				// Keep the download failure as the primary error while
+				// surfacing the cleanup failure as an inspectable cause. The
+				// aggregate is returned instead of logging here, so the same
+				// cleanup failure is not reported twice.
+				err = JoinCleanup(err, errors.Wrapf(rerr, "failed to remove partially downloaded file %s", dst))
 			}
 		}
 	}()
@@ -655,13 +675,18 @@ func DownloadDir(ctx context.Context, logger log.Logger, bkt BucketReader, origi
 
 	if err != nil {
 		downloadedFiles = append(downloadedFiles, dst) // Last, clean up the root dst directory.
-		// Best-effort cleanup if the download failed.
+		// Best-effort cleanup if the download failed. Every cleanup failure is
+		// aggregated and returned alongside the download error so the original
+		// root cause stays first while each cleanup failure remains inspectable
+		// with errors.Is/errors.As. They are not logged separately, so the same
+		// failure is not counted twice.
+		var cleanupErrs errutil.MultiError
 		for _, f := range downloadedFiles {
-			if rerr := os.RemoveAll(f); rerr != nil {
-				level.Warn(logger).Log("msg", "failed to remove file on partial dir download error", "file", f, "err", rerr)
+			if rerr := removePartialPath(f); rerr != nil {
+				cleanupErrs.Add(errors.Wrapf(rerr, "failed to remove partially downloaded path %s", f))
 			}
 		}
-		return err
+		return JoinCleanup(err, cleanupErrs.Err())
 	}
 
 	return nil
@@ -725,15 +750,42 @@ func BucketMetrics(reg prometheus.Registerer, name string) *Metrics {
 
 // WrapWithMetrics takes a bucket and registers metrics with the given registry for
 // operations run against the bucket.
+//
+// If bkt is already instrumented with bucket metrics, either directly or through
+// a chain of BucketUnwrapper wrappers, no new collectors are registered and the
+// returned bucket delegates without recording again. This keeps a single
+// logical operation from being counted once per wrapper.
 func WrapWithMetrics(b Bucket, reg prometheus.Registerer, name string) *metricBucket {
-	metrics := BucketMetrics(reg, name)
-	return wrapWithMetrics(b, metrics)
+	if HasBucketMetricsInstrumentation(b) {
+		return &metricBucket{bkt: b}
+	}
+	return wrapWithMetrics(b, BucketMetrics(reg, name))
 }
 
 // WrapWith takes a `bucket` and `metrics` that returns instrumented bucket.
 // Similar to WrapWithMetrics, but `metrics` can be passed separately as an argument.
 func WrapWith(b Bucket, metrics *Metrics) *metricBucket {
+	if HasBucketMetricsInstrumentation(b) {
+		return &metricBucket{bkt: b}
+	}
 	return wrapWithMetrics(b, metrics)
+}
+
+// HasBucketMetricsInstrumentation reports whether bkt or any bucket it wraps
+// with a BucketUnwrapper already records bucket metrics.
+func HasBucketMetricsInstrumentation(bkt Bucket) bool {
+	const maxDepth = 64
+	for i := 0; bkt != nil && i < maxDepth; i++ {
+		if _, ok := bkt.(*metricBucket); ok {
+			return true
+		}
+		unwrapper, ok := bkt.(BucketUnwrapper)
+		if !ok {
+			return false
+		}
+		bkt = unwrapper.UnwrapBucket()
+	}
+	return false
 }
 
 func wrapWithMetrics(b Bucket, metrics *Metrics) *metricBucket {
@@ -788,7 +840,19 @@ func (b *metricBucket) Provider() ObjProvider {
 	return b.bkt.Provider()
 }
 
+// UnwrapBucket implements BucketUnwrapper.
+func (b *metricBucket) UnwrapBucket() Bucket {
+	return b.bkt
+}
+
 func (b *metricBucket) WithExpectedErrs(fn IsOpFailureExpectedFunc) Bucket {
+	if b.metrics == nil {
+		// Delegation-only wrapper: the inner instrumentation owns the metrics.
+		if ib, ok := b.bkt.(InstrumentedBucket); ok {
+			return &metricBucket{bkt: ib.WithExpectedErrs(fn)}
+		}
+		return b
+	}
 	return &metricBucket{
 		bkt: b.bkt,
 		metrics: &Metrics{
@@ -809,33 +873,31 @@ func (b *metricBucket) ReaderWithExpectedErrs(fn IsOpFailureExpectedFunc) Bucket
 
 func (b *metricBucket) Iter(ctx context.Context, dir string, f func(string) error, options ...IterOption) error {
 	const op = OpIter
+	if b.metrics == nil {
+		return b.bkt.Iter(ctx, dir, f, options...)
+	}
 	b.metrics.ops.WithLabelValues(op).Inc()
 
 	timer := prometheus.NewTimer(b.metrics.opsDuration.WithLabelValues(op))
 	defer timer.ObserveDuration()
 
 	err := b.bkt.Iter(ctx, dir, f, options...)
-	if err != nil {
-		if !b.metrics.isOpFailureExpected(err) && ctx.Err() != context.Canceled {
-			b.metrics.opsFailures.WithLabelValues(op).Inc()
-		}
-	}
+	b.observeFailure(ctx, op, err)
 	return err
 }
 
 func (b *metricBucket) IterWithAttributes(ctx context.Context, dir string, f func(IterObjectAttributes) error, options ...IterOption) error {
 	const op = OpIter
+	if b.metrics == nil {
+		return b.bkt.IterWithAttributes(ctx, dir, f, options...)
+	}
 	b.metrics.ops.WithLabelValues(op).Inc()
 
 	timer := prometheus.NewTimer(b.metrics.opsDuration.WithLabelValues(op))
 	defer timer.ObserveDuration()
 
 	err := b.bkt.IterWithAttributes(ctx, dir, f, options...)
-	if err != nil {
-		if !b.metrics.isOpFailureExpected(err) && ctx.Err() != context.Canceled {
-			b.metrics.opsFailures.WithLabelValues(op).Inc()
-		}
-	}
+	b.observeFailure(ctx, op, err)
 
 	return err
 }
@@ -848,16 +910,31 @@ func (b *metricBucket) SupportedObjectUploadOptions() []ObjectUploadOptionType {
 	return b.bkt.SupportedObjectUploadOptions()
 }
 
+// observeFailure records a failed operation at most once, and only when the
+// failure is a real backend error. Short-circuited and canceled operations are
+// classified but never counted as backend failures.
+func (b *metricBucket) observeFailure(ctx context.Context, op string, err error) bool {
+	if err == nil || b.metrics.isOpFailureExpected(err) {
+		return false
+	}
+	if ClassifyOperationError(ctx, err) != ErrorClassBackend {
+		return false
+	}
+	b.metrics.opsFailures.WithLabelValues(op).Inc()
+	return true
+}
+
 func (b *metricBucket) Attributes(ctx context.Context, name string) (ObjectAttributes, error) {
 	const op = OpAttributes
+	if b.metrics == nil {
+		return b.bkt.Attributes(ctx, name)
+	}
 	b.metrics.ops.WithLabelValues(op).Inc()
 
 	start := time.Now()
 	attrs, err := b.bkt.Attributes(ctx, name)
 	if err != nil {
-		if !b.metrics.isOpFailureExpected(err) && ctx.Err() != context.Canceled {
-			b.metrics.opsFailures.WithLabelValues(op).Inc()
-		}
+		b.observeFailure(ctx, op, err)
 		return attrs, err
 	}
 	b.metrics.opsDuration.WithLabelValues(op).Observe(time.Since(start).Seconds())
@@ -866,15 +943,16 @@ func (b *metricBucket) Attributes(ctx context.Context, name string) (ObjectAttri
 
 func (b *metricBucket) Get(ctx context.Context, name string) (io.ReadCloser, error) {
 	const op = OpGet
+	if b.metrics == nil {
+		return b.bkt.Get(ctx, name)
+	}
 	b.metrics.ops.WithLabelValues(op).Inc()
 
 	start := time.Now()
 
 	rc, err := b.bkt.Get(ctx, name)
 	if err != nil {
-		if !b.metrics.isOpFailureExpected(err) && ctx.Err() != context.Canceled {
-			b.metrics.opsFailures.WithLabelValues(op).Inc()
-		}
+		b.observeFailure(ctx, op, err)
 		b.metrics.opsDuration.WithLabelValues(op).Observe(time.Since(start).Seconds())
 		return nil, err
 	}
@@ -893,15 +971,16 @@ func (b *metricBucket) Get(ctx context.Context, name string) (io.ReadCloser, err
 
 func (b *metricBucket) GetRange(ctx context.Context, name string, off, length int64) (io.ReadCloser, error) {
 	const op = OpGetRange
+	if b.metrics == nil {
+		return b.bkt.GetRange(ctx, name, off, length)
+	}
 	b.metrics.ops.WithLabelValues(op).Inc()
 
 	start := time.Now()
 
 	rc, err := b.bkt.GetRange(ctx, name, off, length)
 	if err != nil {
-		if !b.metrics.isOpFailureExpected(err) && ctx.Err() != context.Canceled {
-			b.metrics.opsFailures.WithLabelValues(op).Inc()
-		}
+		b.observeFailure(ctx, op, err)
 		b.metrics.opsDuration.WithLabelValues(op).Observe(time.Since(start).Seconds())
 		return nil, err
 	}
@@ -920,14 +999,15 @@ func (b *metricBucket) GetRange(ctx context.Context, name string, off, length in
 
 func (b *metricBucket) Exists(ctx context.Context, name string) (bool, error) {
 	const op = OpExists
+	if b.metrics == nil {
+		return b.bkt.Exists(ctx, name)
+	}
 	b.metrics.ops.WithLabelValues(op).Inc()
 
 	start := time.Now()
 	ok, err := b.bkt.Exists(ctx, name)
 	if err != nil {
-		if !b.metrics.isOpFailureExpected(err) && ctx.Err() != context.Canceled {
-			b.metrics.opsFailures.WithLabelValues(op).Inc()
-		}
+		b.observeFailure(ctx, op, err)
 		return false, err
 	}
 	b.metrics.opsDuration.WithLabelValues(op).Observe(time.Since(start).Seconds())
@@ -936,6 +1016,9 @@ func (b *metricBucket) Exists(ctx context.Context, name string) (bool, error) {
 
 func (b *metricBucket) Upload(ctx context.Context, name string, r io.Reader, opts ...ObjectUploadOption) error {
 	const op = OpUpload
+	if b.metrics == nil {
+		return b.bkt.Upload(ctx, name, r, opts...)
+	}
 	b.metrics.ops.WithLabelValues(op).Inc()
 
 	start := time.Now()
@@ -959,9 +1042,7 @@ func (b *metricBucket) Upload(ctx context.Context, name string, r io.Reader, opt
 
 	err := b.bkt.Upload(ctx, name, r, opts...)
 	if err != nil {
-		if !b.metrics.isOpFailureExpected(err) && !errors.Is(ctx.Err(), context.Canceled) {
-			b.metrics.opsFailures.WithLabelValues(op).Inc()
-		}
+		b.observeFailure(ctx, op, err)
 		return err
 	}
 	if metricsReader != nil {
@@ -978,13 +1059,14 @@ func (b *metricBucket) Upload(ctx context.Context, name string, r io.Reader, opt
 
 func (b *metricBucket) Delete(ctx context.Context, name string) error {
 	const op = OpDelete
+	if b.metrics == nil {
+		return b.bkt.Delete(ctx, name)
+	}
 	b.metrics.ops.WithLabelValues(op).Inc()
 
 	start := time.Now()
 	if err := b.bkt.Delete(ctx, name); err != nil {
-		if !b.metrics.isOpFailureExpected(err) && ctx.Err() != context.Canceled {
-			b.metrics.opsFailures.WithLabelValues(op).Inc()
-		}
+		b.observeFailure(ctx, op, err)
 		return err
 	}
 	b.metrics.opsDuration.WithLabelValues(op).Observe(time.Since(start).Seconds())
@@ -1081,7 +1163,9 @@ func (r *timingReader) Close() error {
 		closeErr = closer.Close()
 
 		if !r.alreadyGotErr && closeErr != nil {
-			r.failed.WithLabelValues(r.op).Inc()
+			if !r.isFailureExpected(closeErr) && ClassifyError(closeErr) == ErrorClassBackend {
+				r.failed.WithLabelValues(r.op).Inc()
+			}
 			r.alreadyGotErr = true
 		}
 	}
@@ -1113,7 +1197,7 @@ func (r *timingReader) updateMetrics(n int, err error) {
 	// Report metric just once.
 	if !r.alreadyGotErr && err != nil && err != io.EOF {
 		// Upload failures are recorded at the operation boundary by metricBucket.Upload.
-		if r.op != OpUpload && !r.isFailureExpected(err) && !errors.Is(err, context.Canceled) {
+		if r.op != OpUpload && !r.isFailureExpected(err) && ClassifyError(err) == ErrorClassBackend {
 			r.failed.WithLabelValues(r.op).Inc()
 		}
 		r.alreadyGotErr = true

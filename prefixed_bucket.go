@@ -41,6 +41,11 @@ func withPrefix(prefix, name string) string {
 
 func (p *PrefixedBucket) Provider() ObjProvider { return p.bkt.Provider() }
 
+// UnwrapBucket implements BucketUnwrapper so instrumentation wrappers can see
+// through the prefix wrapper and avoid instrumenting the same logical operation
+// twice.
+func (p *PrefixedBucket) UnwrapBucket() Bucket { return p.bkt }
+
 func (p *PrefixedBucket) Close() error {
 	return p.bkt.Close()
 }
